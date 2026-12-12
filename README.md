@@ -1,30 +1,83 @@
 # Nitro Control
 
-Учебный проект на Rust — GTK-приложение для Acer Nitro ANV16S-41 на Arch Linux, которое постепенно повторяет доступные в Linux возможности NitroSense.
+**English** · [Русский](README.ru.md)
 
-## Запуск
+A GTK 4 control center for the **Acer Nitro ANV16S-41** on Linux, written in Rust. It brings the NitroSense features that Linux can actually expose.
+
+> Unofficial project, not affiliated with or endorsed by Acer. The interface is currently **Russian only**.
+
+## Quick install (Arch Linux)
+
+```sh
+git clone https://github.com/Ketsushira/Nitro-control.git && cd Nitro-control && ./install.sh
+```
+
+The script installs the dependencies with `pacman`, builds a release binary into `~/.local/bin` and adds a menu entry. Run it as your normal user, without `sudo`.
+
+On other distributions install GTK 4 development files and Rust 1.88+, then run `./tools/install-user-app.sh`.
+
+## Features
+
+| Feature | Needs |
+| --- | --- |
+| CPU, GPU, memory, battery, temperatures, network, 60-minute charts | nothing extra (NVIDIA data needs `nvidia-smi`) |
+| Power profiles | kernel `platform_profile` |
+| 4-zone keyboard RGB | ENEK5130 HID controller |
+| Scenarios with automatic switching when an app starts | nothing extra |
+| App launcher with favorites and NVIDIA PRIME launch | NVIDIA driver for PRIME |
+| SMART disk check | `smartmontools`, `polkit` |
+| Fans, GPU MUX, charge limit, battery calibration, USB charging, LCD overdrive | `linuwu-sense` driver |
+| Blue light filter | `wlsunset`, Niri |
+| Lower refresh rate on battery | Niri |
+| Audio presets | EasyEffects |
+
+Unavailable features are reported as unavailable in the app.
+
+## Compatibility
+
+Built for one model: **Nitro ANV16S-41**, Arch Linux, Niri. Other Acer laptops are untested, and the driver installer refuses to run on them. Details: [docs/HARDWARE.md](docs/HARDWARE.md).
+
+Privileged actions go through `pkexec`, so your desktop needs a running polkit agent.
+
+## Hardware driver (optional)
+
+Open the fans page and press the install button. It builds [Linuwu-Sense](https://github.com/0x7375646F/Linuwu-Sense) at a pinned commit of the **unmerged** [pull request #154](https://github.com/0x7375646F/Linuwu-Sense/pull/154).
+
+**Use at your own risk.** It is a third-party kernel module that replaces `acer_wmi`, and its installer also adds a system service, a `linuwu_sense` group and its own helper tools. You need `dkms`, `git` and headers for the running kernel, and Secure Boot must be off or the module signed. Log out and back in afterwards.
+
+## Niri key binding (optional)
+
+To open the app with the NitroSense key, add this inside `binds` in your Niri config:
+
+```kdl
+XF86Presentation { spawn "sh" "-c" "$HOME/.local/bin/nitro-control"; }
+```
+
+## Uninstall
+
+```sh
+./uninstall.sh
+```
+
+To remove the driver as well:
+
+```sh
+git clone https://github.com/0x7375646F/Linuwu-Sense.git && cd Linuwu-Sense
+git fetch origin refs/pull/154/head && git checkout c8a7c08df7511069fbb5fe261023c0add9032b0d
+sudo make uninstall
+sudo rm -f /etc/tmpfiles.d/nitro-control-gpu-mode.conf
+```
+
+## Development
 
 ```sh
 cargo run
+cargo test
+cargo clippy
 ```
 
-Для обычного запуска из меню приложений установи release-сборку в `~/.local/bin`, desktop-ярлык и значок:
+Notes on the Rust concepts used in the code (in Russian): [docs/RUST-LESSONS.md](docs/RUST-LESSONS.md).
 
-```sh
-./tools/install-user-app.sh
-```
+## License
 
-На этом ноутбуке установщик также обновляет существующую привязку `XF86Presentation` в Niri, если она указывает на debug-сборку этого проекта.
-
-Главный экран показывает датчики CPU/GPU, память и батарею, позволяет быстро применить сценарий и открывать закреплённые приложения. Разделы приложения включают режим питания, вентиляторы, RGB клавиатуры, 60-минутный мониторинг, Checkup с одной кнопкой проверки компонентов, SMART и оценкой оставшегося времени батареи, поиск, запуск и привязку приложений к сценариям (включая отдельный запуск через NVIDIA PRIME), аппаратные настройки и пользовательские сценарии. На Niri доступен приблизительный программный фильтр синего света через `wlsunset`, только для встроенного экрана и пока открыто Nitro Control. Если установлен EasyEffects, Nitro Control добавляет шесть аккуратных примерных эквалайзеров для игр, фильмов, музыки и голоса; также доступны пользовательские выходные пресеты. Пресет применяется только при выборе и применении сценария. Это обычный Linux EQ, не копия TrueHarmony от Acer. Display Power Saver на батарее переключает встроенный экран на доступную низкую частоту, при подключении питания и закрытии приложения исходная частота восстанавливается. Сценарии сохраняются в `~/.config/nitro-control/scenarios.json`, закреплённые приложения — в `~/.config/nitro-control/favorite-apps.json`, настройка экрана — в `~/.config/nitro-control/display-saver.json`.
-
-Управление вентиляторами, GPU MUX, лимитом заряда и дополнительными функциями требует драйвера `linuwu-sense`. На странице охлаждения Nitro Control показывает, когда headers совпадут с работающим ядром, и позволяет открыть установщик через системный запрос прав. Скрипт собирает закреплённую ревизию драйвера с поддержкой GPU MUX. После установки потребуется выйти и войти в сеанс для новых прав группы. RGB-контроллер на ANV16S-41 подключён отдельно через ENEK5130 HID.
-
-Это не полная копия NitroSense: доступность отдельных функций зависит от BIOS и Linux-драйвера. Приложение показывает недоступные аппаратные настройки, вместо того чтобы изображать успешное применение.
-
-План функций и сведения о драйверах для этого ноутбука: [docs/ROADMAP.md](docs/ROADMAP.md).
-Краткий разбор Rust-концепций в коде: [docs/RUST-LESSONS.md](docs/RUST-LESSONS.md).
-
-Калибровка батареи в Checkup требует Linuwu-Sense с соответствующей функцией, подключённый адаптер и явное подтверждение. Процесс полностью заряжает батарею, разряжает до нуля и заряжает снова; адаптер нужно оставить подключённым. Калибровку можно остановить кнопкой в приложении.
-
-Единицы температуры можно переключить между °C и °F в персональных настройках; выбор сохраняется в `~/.config/nitro-control/settings.json`.
+[MIT](LICENSE)
