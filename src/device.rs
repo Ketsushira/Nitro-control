@@ -525,19 +525,18 @@ fn collect_amdgpu(snapshot: &mut Snapshot) {
     snapshot.amd_gpu_memory_total_bytes =
         read_text(&device.join("mem_info_vram_total")).and_then(|value| value.parse().ok());
 
-    if let Ok(hwmons) = fs::read_dir("/sys/class/hwmon") {
-        if let Some(hwmon) = hwmons
+    if let Ok(hwmons) = fs::read_dir("/sys/class/hwmon")
+        && let Some(hwmon) = hwmons
             .flatten()
             .find(|entry| read_text(&entry.path().join("name")).as_deref() == Some("amdgpu"))
-        {
-            let path = hwmon.path();
-            snapshot.amd_gpu_clock_mhz = read_text(&path.join("freq1_input"))
-                .and_then(|value| value.parse::<f64>().ok())
-                .map(|hz| hz / 1_000_000.0);
-            snapshot.amd_gpu_power_watts = read_text(&path.join("power1_average"))
-                .and_then(|value| value.parse::<f64>().ok())
-                .map(|microwatts| microwatts / 1_000_000.0);
-        }
+    {
+        let path = hwmon.path();
+        snapshot.amd_gpu_clock_mhz = read_text(&path.join("freq1_input"))
+            .and_then(|value| value.parse::<f64>().ok())
+            .map(|hz| hz / 1_000_000.0);
+        snapshot.amd_gpu_power_watts = read_text(&path.join("power1_average"))
+            .and_then(|value| value.parse::<f64>().ok())
+            .map(|microwatts| microwatts / 1_000_000.0);
     }
 }
 

@@ -13,8 +13,8 @@ command -v cargo >/dev/null || {
 }
 
 cd "$PROJECT_DIR"
-cargo build --release
-install -Dm755 target/release/nitro-control "$BIN_DIR/nitro-control"
+cargo build --release --locked
+install -Dm755 "${CARGO_TARGET_DIR:-target}/release/nitro-control" "$BIN_DIR/nitro-control"
 desktop_file="$(mktemp)"
 trap 'rm -f "$desktop_file"' EXIT
 sed \
@@ -24,20 +24,6 @@ sed \
 install -Dm644 "$desktop_file" "$APP_DIR/nitro-control.desktop"
 install -Dm644 data/io.github.q.nitrocontrol.svg "$ICON_DIR/io.github.q.nitrocontrol.svg"
 install -Dm755 tools/install-hardware-driver.sh "$DATA_DIR/install-hardware-driver.sh"
-
-niri_config="${HOME}/.config/niri/config.d/90-user-extra.kdl"
-old_binary="${PROJECT_DIR}/target/debug/nitro-control"
-if [[ -f "$niri_config" ]] && grep -Fq "$old_binary" "$niri_config"; then
-    python3 - "$niri_config" "$old_binary" "$BIN_DIR/nitro-control" <<'PY'
-from pathlib import Path
-import sys
-
-config = Path(sys.argv[1])
-contents = config.read_text()
-config.write_text(contents.replace(sys.argv[2], sys.argv[3]))
-PY
-    echo "Привязка клавиши NitroSense обновлена на установленную версию."
-fi
 
 if command -v update-desktop-database >/dev/null; then
     update-desktop-database "$APP_DIR" || true

@@ -2,6 +2,12 @@
 name = "nitro-control"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "GTK 4 control center for Acer Nitro laptops on Linux"
+license = "MIT"
+repository = "https://github.com/Ketsushira/Nitro-control"
+readme = "README.md"
+publish = false
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.10" }

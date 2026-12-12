@@ -1,1 +1,0 @@
-/home/q/Projects/Nitro\ control/target/debug/nitro-control: /home/q/Projects/Nitro\ control/src/blue_light.rs /home/q/Projects/Nitro\ control/src/device.rs /home/q/Projects/Nitro\ control/src/lighting.rs /home/q/Projects/Nitro\ control/src/main.rs /home/q/Projects/Nitro\ control/src/scenario.rs

@@ -61,15 +61,7 @@ fn run_admin_command(arguments: &[String]) -> i32 {
                 return 3;
             };
             let values = (&arguments[1], &arguments[2]);
-            let valid = values
-                .0
-                .parse::<u8>()
-                .is_ok_and(|v| v == 0 || (20..=100).contains(&v))
-                && values
-                    .1
-                    .parse::<u8>()
-                    .is_ok_and(|v| v == 0 || (20..=100).contains(&v));
-            if !valid {
+            if !valid_fan_text(values.0) || !valid_fan_text(values.1) {
                 eprintln!("Скорость должна быть 0 (авто) или от 20 до 100 процентов");
                 return 2;
             }
@@ -201,6 +193,12 @@ fn run_admin_command(arguments: &[String]) -> i32 {
     }
 }
 
+/// Всё, от чего зависит вид кнопок профилей: список, активный, драйвер, питание.
+type ProfileButtonsState = (Vec<String>, Option<String>, bool, Option<bool>);
+
+/// Список сценариев в строке приложения и имя процесса этого приложения.
+type AppLinkControl = (DropDown, Option<String>);
+
 #[derive(Clone)]
 struct ViewState {
     current_profile: Label,
@@ -235,6 +233,7 @@ struct ViewState {
     fan_state: Label,
     home_fan_state: Label,
     fan_rpm_state: Label,
+    home_fan_rpm_state: Label,
     temperature_unit: DropDown,
     fahrenheit: Rc<Cell<bool>>,
     monitor_temperature_unit: Label,
@@ -247,7 +246,7 @@ struct ViewState {
     home_scenario_apply: Button,
     favorite_apps_view: gtk::FlowBox,
     favorite_app_ids: Rc<RefCell<HashSet<String>>>,
-    app_link_controls: Rc<RefCell<Vec<(DropDown, Option<String>)>>>,
+    app_link_controls: Rc<RefCell<Vec<AppLinkControl>>>,
     fan_cpu: Scale,
     fan_gpu: Scale,
     limiter_button: Button,
@@ -260,6 +259,13 @@ struct ViewState {
     gpu_mode_apply: Button,
     gpu_mode_initial: Option<u8>,
     gpu_mode_pending_reboot: Rc<Cell<bool>>,
+    // Последние значения, уже показанные в виджетах. Виджет перезаписывается только
+    // при их изменении, чтобы обновление раз в 2 секунды не сбрасывало выбор пользователя.
+    shown_fans: Rc<Cell<Option<(u8, u8)>>>,
+    shown_gpu_mode: Rc<Cell<Option<u8>>>,
+    shown_driver: Rc<Cell<Option<bool>>>,
+    shown_profiles: Rc<RefCell<Option<ProfileButtonsState>>>,
+    refreshing: Rc<Cell<bool>>,
     rgb_effect: DropDown,
     rgb_brightness: Scale,
     rgb_speed: Scale,
@@ -432,6 +438,8 @@ fn build_window(app: &Application) {
     home_fan_state.set_halign(Align::Start);
     let fan_rpm_state = Label::new(Some("RPM: датчики не обнаружены"));
     fan_rpm_state.set_halign(Align::Start);
+    let home_fan_rpm_state = Label::new(Some("RPM: датчики не обнаружены"));
+    home_fan_rpm_state.set_halign(Align::Start);
     let temperature_unit = DropDown::from_strings(&["Цельсий · °C", "Фаренгейт · °F"]);
     temperature_unit.set_selected(u32::from(app_settings.fahrenheit));
     let monitor_temperature_unit = Label::new(Some("Температура в графиках: °C"));
@@ -609,6 +617,7 @@ fn build_window(app: &Application) {
         fan_state: fan_state.clone(),
         home_fan_state: home_fan_state.clone(),
         fan_rpm_state: fan_rpm_state.clone(),
+        home_fan_rpm_state: home_fan_rpm_state.clone(),
         temperature_unit: temperature_unit.clone(),
         fahrenheit: fahrenheit.clone(),
         monitor_temperature_unit: monitor_temperature_unit.clone(),
@@ -634,6 +643,11 @@ fn build_window(app: &Application) {
         gpu_mode_apply: gpu_mode_apply.clone(),
         gpu_mode_initial: snapshot.gpu_mode,
         gpu_mode_pending_reboot: gpu_mode_pending_reboot.clone(),
+        shown_fans: Rc::default(),
+        shown_gpu_mode: Rc::default(),
+        shown_driver: Rc::default(),
+        shown_profiles: Rc::default(),
+        refreshing: Rc::default(),
         rgb_effect: rgb_effect.clone(),
         rgb_brightness: rgb_brightness.clone(),
         rgb_speed: rgb_speed.clone(),
@@ -722,16 +736,25 @@ fn build_window(app: &Application) {
     refresh_views(&refs);
     setup_actions(&refs);
 
+    record_history(&refs, &snapshot);
+
     let refs_timer = refs.clone();
     gtk::glib::timeout_add_local(Duration::from_secs(2), move || {
-        let next = collect_snapshot();
-        *refs_timer.last_snapshot.borrow_mut() = next.clone();
-        update_labels(&refs_timer, &next);
-        check_app_sync(&refs_timer);
-        sync_active_scenario_profile(&refs_timer);
-        sync_display_power_saver(&refs_timer, &next);
-        for chart in &refs_timer.charts {
-            chart.queue_draw();
+        // Если предыдущий опрос датчиков ещё идёт, новый не запускаем.
+        if !refs_timer.refreshing.replace(true) {
+            let refs = refs_timer.clone();
+            gtk::glib::spawn_future_local(async move {
+                if let Some(next) = refresh_snapshot(&refs).await {
+                    record_history(&refs, &next);
+                    check_app_sync(&refs);
+                    sync_active_scenario_profile(&refs);
+                    sync_display_power_saver(&refs, &next);
+                    for chart in &refs.charts {
+                        chart.queue_draw();
+                    }
+                }
+                refs.refreshing.set(false);
+            });
         }
         gtk::glib::ControlFlow::Continue
     });
@@ -744,6 +767,26 @@ fn build_window(app: &Application) {
     });
 
     window.present();
+}
+
+/// Читает датчики в фоновом потоке (nvidia-smi может отвечать долго),
+/// а виджеты обновляет уже в потоке интерфейса.
+async fn refresh_snapshot(refs: &ViewState) -> Option<Snapshot> {
+    let next = gtk::gio::spawn_blocking(collect_snapshot).await.ok()?;
+    *refs.last_snapshot.borrow_mut() = next.clone();
+    update_labels(refs, &next);
+    Some(next)
+}
+
+/// То же, что `try_setting`, но не замораживает окно, пока pkexec ждёт пароль.
+async fn try_setting_in_background(operation: &[&str]) -> Result<(), String> {
+    let operation: Vec<String> = operation.iter().map(|part| (*part).to_owned()).collect();
+    gtk::gio::spawn_blocking(move || {
+        let parts: Vec<&str> = operation.iter().map(String::as_str).collect();
+        try_setting(&parts)
+    })
+    .await
+    .unwrap_or_else(|_| Err("Фоновая операция аварийно завершилась".into()))
 }
 
 fn home_page(refs: &ViewState, snapshot: &Snapshot) -> GtkBox {
@@ -845,7 +888,7 @@ fn home_page(refs: &ViewState, snapshot: &Snapshot) -> GtkBox {
     let cooling_card = card();
     cooling_card.append(&section_title("Охлаждение"));
     cooling_card.append(&refs.home_fan_state);
-    cooling_card.append(&refs.fan_rpm_state);
+    cooling_card.append(&refs.home_fan_rpm_state);
     page.append(&cooling_card);
 
     let gpu_card = card();
@@ -1017,15 +1060,18 @@ fn checkup_page(refs: &ViewState) -> GtkBox {
     let smart_check = Button::with_label("Проверить всё");
     smart_check.add_css_class("accent-button");
     let refs_smart = refs.clone();
-    smart_check.connect_clicked(move |_| {
-        let snapshot = collect_snapshot();
-        *refs_smart.last_snapshot.borrow_mut() = snapshot.clone();
-        update_labels(&refs_smart, &snapshot);
-        refs_smart
-            .checkup_smart
-            .set_text("Запрашиваю SMART-статус накопителей…");
-        check_smart_health(&refs_smart);
-        refs_smart.status.set_text("Проверка системы завершена");
+    smart_check.connect_clicked(move |button| {
+        let refs = refs_smart.clone();
+        let button = button.clone();
+        button.set_sensitive(false);
+        gtk::glib::spawn_future_local(async move {
+            refresh_snapshot(&refs).await;
+            refs.checkup_smart
+                .set_text("Запрашиваю SMART-статус накопителей…");
+            check_smart_health(&refs).await;
+            refs.status.set_text("Проверка системы завершена");
+            button.set_sensitive(true);
+        });
     });
     card.append(&smart_check);
     card.append(&muted_label("Оценка батареи сравнивает текущую полную ёмкость с заводской и служит ориентиром. SMART проверяется вручную по запросу и требует системных прав."));
@@ -1434,29 +1480,25 @@ fn setup_actions(refs: &ViewState) {
         );
     });
 
-    for (button, key, current) in [
-        (
-            &refs.lcd_overdrive_button,
-            "lcd_override",
-            refs.last_snapshot.borrow().lcd_overdrive,
-        ),
-        (
-            &refs.boot_sound_button,
-            "boot_animation_sound",
-            refs.last_snapshot.borrow().boot_animation_sound,
-        ),
-        (
-            &refs.backlight_timeout_button,
-            "backlight_timeout",
-            refs.last_snapshot.borrow().backlight_timeout,
-        ),
-    ] {
+    type ReadFlag = fn(&Snapshot) -> Option<bool>;
+    let toggles: [(&Button, &'static str, ReadFlag); 3] = [
+        (&refs.lcd_overdrive_button, "lcd_override", |s| {
+            s.lcd_overdrive
+        }),
+        (&refs.boot_sound_button, "boot_animation_sound", |s| {
+            s.boot_animation_sound
+        }),
+        (&refs.backlight_timeout_button, "backlight_timeout", |s| {
+            s.backlight_timeout
+        }),
+    ];
+    for (button, key, read) in toggles {
         let refs_toggle = refs.clone();
-        let key = key.to_owned();
-        let next = if current == Some(true) { "0" } else { "1" };
-        let next = next.to_owned();
         button.connect_clicked(move |_| {
-            run_setting(&refs_toggle, &["driver", key.as_str(), next.as_str()])
+            // Состояние читается в момент нажатия, а не при запуске программы.
+            let current = read(&refs_toggle.last_snapshot.borrow());
+            let next = if current == Some(true) { "0" } else { "1" };
+            run_setting(&refs_toggle, &["driver", key, next]);
         });
     }
     let refs_usb = refs.clone();
@@ -1610,6 +1652,13 @@ fn save_scenario(refs: &ViewState) {
         refs.status.set_text(
             "Linuwu-Sense не поддерживает Quiet/Performance/Turbo от батареи; выбери Эко или Сбалансированный",
         );
+        return;
+    }
+    if !valid_fan_value(refs.scenario_fan_cpu.value() as u8)
+        || !valid_fan_value(refs.scenario_fan_gpu.value() as u8)
+    {
+        refs.status
+            .set_text("Вентиляторы в сценарии: 0 (авто) или от 20 до 100%");
         return;
     }
     let colors = std::array::from_fn(|index| color_channels(&refs.scenario_rgb_colors[index]));
@@ -1822,10 +1871,10 @@ fn available_easyeffects_presets() -> Vec<String> {
                 vec![path]
             };
             for candidate in candidates {
-                if candidate.extension().is_some_and(|ext| ext == "json") {
-                    if let Some(name) = candidate.file_stem().and_then(|name| name.to_str()) {
-                        presets.insert(name.to_owned());
-                    }
+                if candidate.extension().is_some_and(|ext| ext == "json")
+                    && let Some(name) = candidate.file_stem().and_then(|name| name.to_str())
+                {
+                    presets.insert(name.to_owned());
                 }
             }
         }
@@ -2055,7 +2104,7 @@ fn refresh_scenario_list(refs: &ViewState) {
         let refs_duplicate = refs.clone();
         let scenario_duplicate = scenario.clone();
         duplicate.connect_clicked(move |_| {
-            let mut store = refs_duplicate.scenarios.borrow_mut();
+            let mut store = refs_duplicate.scenarios.borrow().clone();
             let base_name = format!("{} (копия)", scenario_duplicate.name);
             let mut name = base_name.clone();
             let mut suffix = 2;
@@ -2069,7 +2118,7 @@ fn refresh_scenario_list(refs: &ViewState) {
             store.scenarios.push(copy);
             match store.save() {
                 Ok(()) => {
-                    drop(store);
+                    *refs_duplicate.scenarios.borrow_mut() = store;
                     refresh_scenario_list(&refs_duplicate);
                     refs_duplicate
                         .status
@@ -2084,11 +2133,11 @@ fn refresh_scenario_list(refs: &ViewState) {
         let refs_remove = refs.clone();
         let name = scenario.name.clone();
         remove.connect_clicked(move |_| {
-            let mut store = refs_remove.scenarios.borrow_mut();
+            let mut store = refs_remove.scenarios.borrow().clone();
             store.scenarios.retain(|saved| saved.name != name);
             match store.save() {
                 Ok(()) => {
-                    drop(store);
+                    *refs_remove.scenarios.borrow_mut() = store;
                     refresh_scenario_list(&refs_remove);
                     refs_remove.status.set_text("Сценарий удалён");
                 }
@@ -2271,26 +2320,33 @@ fn running_process_names() -> HashSet<String> {
                 names.insert(comm);
             }
         }
-        if let Ok(executable) = fs::read_link(directory.join("exe")) {
-            if let Some(name) = executable.file_name().and_then(|name| name.to_str()) {
-                names.insert(name.to_lowercase());
-            }
+        if let Ok(executable) = fs::read_link(directory.join("exe"))
+            && let Some(name) = executable.file_name().and_then(|name| name.to_str())
+        {
+            names.insert(name.to_lowercase());
         }
-        if let Ok(command_line) = fs::read(directory.join("cmdline")) {
-            if let Some(first) = command_line.split(|byte| *byte == 0).next() {
-                if let Ok(first) = std::str::from_utf8(first) {
-                    if let Some(name) = Path::new(first).file_name().and_then(|name| name.to_str())
-                    {
-                        names.insert(name.to_lowercase());
-                    }
-                }
-            }
+        if let Ok(command_line) = fs::read(directory.join("cmdline"))
+            && let Some(first) = command_line.split(|byte| *byte == 0).next()
+            && let Ok(first) = std::str::from_utf8(first)
+            && let Some(name) = Path::new(first).file_name().and_then(|name| name.to_str())
+        {
+            names.insert(name.to_lowercase());
         }
     }
     names
 }
 
 fn apply_scenario(refs: &ViewState, scenario: &Scenario) {
+    let refs = refs.clone();
+    let scenario = scenario.clone();
+    gtk::glib::spawn_future_local(async move {
+        apply_scenario_steps(&refs, &scenario).await;
+    });
+}
+
+async fn apply_scenario_steps(refs: &ViewState, scenario: &Scenario) {
+    // Пока мы ждали пароль, пользователь мог выбрать другой сценарий.
+    let replaced = || refs.active_scenario.borrow().as_deref() != Some(scenario.name.as_str());
     let snapshot = refs.last_snapshot.borrow().clone();
     *refs.active_scenario.borrow_mut() = Some(scenario.name.clone());
     if let Some(index) = refs
@@ -2316,16 +2372,21 @@ fn apply_scenario(refs: &ViewState, scenario: &Scenario) {
     } else {
         let on_ac = snapshot.on_ac_power == Some(true);
         *refs.last_profile_sync.borrow_mut() = Some((on_ac, profile.to_owned()));
-        if let Err(error) = try_setting(&["profile", profile]) {
+        if let Err(error) = try_setting_in_background(&["profile", profile]).await {
             unavailable.push(format!("режим питания: {error}"));
         }
     }
+    if replaced() {
+        return;
+    }
     if snapshot.driver_available {
-        if let Err(error) = try_setting(&[
+        if let Err(error) = try_setting_in_background(&[
             "fan",
             &scenario.cpu_fan.to_string(),
             &scenario.gpu_fan.to_string(),
-        ]) {
+        ])
+        .await
+        {
             unavailable.push(format!("вентиляторы: {error}"));
         }
     } else {
@@ -2349,18 +2410,22 @@ fn apply_scenario(refs: &ViewState, scenario: &Scenario) {
         color_hex(colors[3]),
     ];
     let rgb_args: Vec<&str> = rgb_values.iter().map(String::as_str).collect();
-    if let Err(error) = try_setting(&rgb_args) {
+    if replaced() {
+        return;
+    }
+    if let Err(error) = try_setting_in_background(&rgb_args).await {
         unavailable.push(format!("подсветка: {error}"));
     }
-    if !scenario.audio_preset.is_empty() {
-        if let Err(error) = apply_audio_preset(&scenario.audio_preset) {
-            unavailable.push(format!("звук: {error}"));
-        }
+    if !scenario.audio_preset.is_empty()
+        && let Err(error) = apply_audio_preset(&scenario.audio_preset)
+    {
+        unavailable.push(format!("звук: {error}"));
     }
 
-    let next = collect_snapshot();
-    *refs.last_snapshot.borrow_mut() = next.clone();
-    update_labels(refs, &next);
+    refresh_snapshot(refs).await;
+    if replaced() {
+        return;
+    }
     if unavailable.is_empty() {
         refs.status
             .set_text(&format!("Сценарий «{}» применён", scenario.name));
@@ -2406,16 +2471,19 @@ fn sync_active_scenario_profile(refs: &ViewState) {
     if snapshot.profile.as_deref() == Some(profile.as_str()) {
         return;
     }
-    match try_setting(&["profile", &profile]) {
-        Ok(()) => refs.status.set_text(&format!(
-            "Питание изменилось · для сценария «{}» включён профиль «{}»",
-            scenario.name, profile
-        )),
-        Err(error) => refs.status.set_text(&format!(
-            "Питание изменилось · профиль «{}» сценария «{}» не применён: {}",
-            profile, scenario.name, error
-        )),
-    }
+    let refs = refs.clone();
+    gtk::glib::spawn_future_local(async move {
+        match try_setting_in_background(&["profile", &profile]).await {
+            Ok(()) => refs.status.set_text(&format!(
+                "Питание изменилось · для сценария «{}» включён профиль «{}»",
+                scenario.name, profile
+            )),
+            Err(error) => refs.status.set_text(&format!(
+                "Питание изменилось · профиль «{}» сценария «{}» не применён: {}",
+                profile, scenario.name, error
+            )),
+        }
+    });
 }
 
 fn sync_display_power_saver(refs: &ViewState, snapshot: &Snapshot) {
@@ -2661,8 +2729,7 @@ fn refresh_views(refs: &ViewState) {
 }
 
 fn request_battery_calibration(refs: &ViewState) {
-    let snapshot = collect_snapshot();
-    *refs.last_snapshot.borrow_mut() = snapshot.clone();
+    let snapshot = refs.last_snapshot.borrow().clone();
     if snapshot.battery_calibration == Some(true) {
         run_setting(refs, &["battery-calibration", "0"]);
         return;
@@ -2692,9 +2759,7 @@ fn request_battery_calibration(refs: &ViewState) {
     dialog.connect_response(move |dialog, response| {
         dialog.close();
         if response == gtk::ResponseType::Accept {
-            let current = collect_snapshot();
-            *refs_confirm.last_snapshot.borrow_mut() = current.clone();
-            if current.on_ac_power != Some(true) {
+            if refs_confirm.last_snapshot.borrow().on_ac_power != Some(true) {
                 refs_confirm
                     .battery_calibration_state
                     .set_text("Адаптер отключён — калибровка не запущена");
@@ -2714,17 +2779,16 @@ fn update_labels(refs: &ViewState, snapshot: &Snapshot) {
             "Температура в графиках: °C"
         });
     let gpu_mode_name = match snapshot.gpu_mode {
-        Some(0) => {
-            refs.gpu_mode_choice.set_selected(0);
-            Some("Optimus")
-        }
-        Some(1) => {
-            refs.gpu_mode_choice.set_selected(1);
-            Some("NVIDIA GPU only")
-        }
+        Some(0) => Some("Optimus"),
+        Some(1) => Some("NVIDIA GPU only"),
         Some(2) => Some("автоматический выбор прошивки"),
         _ => None,
     };
+    if refs.shown_gpu_mode.replace(snapshot.gpu_mode) != snapshot.gpu_mode
+        && let Some(mode @ (0 | 1)) = snapshot.gpu_mode
+    {
+        refs.gpu_mode_choice.set_selected(u32::from(mode));
+    }
     if let Some(mode) = gpu_mode_name {
         if refs.gpu_mode_pending_reboot.get() {
             refs.gpu_mode_state
@@ -2809,7 +2873,7 @@ fn update_labels(refs: &ViewState, snapshot: &Snapshot) {
         &snapshot
             .gpu_temperature
             .as_deref()
-            .and_then(|value| parse_number(value))
+            .and_then(parse_number)
             .map(|value| format_temperature(value, fahrenheit))
             .or(amd_gpu_temperature.clone())
             .unwrap_or_else(|| "—".to_owned()),
@@ -2922,32 +2986,39 @@ fn update_labels(refs: &ViewState, snapshot: &Snapshot) {
         let fan_text = format!("CPU: {cpu}% · GPU: {gpu}%");
         refs.fan_state.set_text(&fan_text);
         refs.home_fan_state.set_text(&fan_text);
-        refs.fan_cpu.set_value(cpu as f64);
-        refs.fan_gpu.set_value(gpu as f64);
+        if refs.shown_fans.replace(Some((cpu, gpu))) != Some((cpu, gpu)) {
+            refs.fan_cpu.set_value(cpu as f64);
+            refs.fan_gpu.set_value(gpu as f64);
+        }
     } else {
+        refs.shown_fans.set(None);
         refs.fan_state
             .set_text("Параметры вентиляторов недоступны — работает режим Auto");
         refs.home_fan_state
             .set_text("Команда недоступна · управление оставлено прошивке");
     }
-    if snapshot.fan_speeds.is_empty() {
-        refs.fan_rpm_state
-            .set_text("RPM: датчики hwmon не обнаружены");
+    let rpm_text = if snapshot.fan_speeds.is_empty() {
+        "RPM: датчики hwmon не обнаружены".to_owned()
     } else {
-        let values = snapshot
+        snapshot
             .fan_speeds
             .iter()
             .map(|fan| format!("{} {}: {} RPM", fan.device, fan.sensor, fan.rpm))
             .collect::<Vec<_>>()
-            .join(" · ");
-        refs.fan_rpm_state.set_text(&values);
-    }
+            .join(" · ")
+    };
+    refs.fan_rpm_state.set_text(&rpm_text);
+    refs.home_fan_rpm_state.set_text(&rpm_text);
+    let driver_changed = refs.shown_driver.replace(Some(snapshot.driver_available))
+        != Some(snapshot.driver_available);
     if snapshot.driver_available {
         refs.driver_state.set_text("linuwu-sense обнаружен");
         refs.driver_install_button
             .set_label("Linuwu-Sense установлен");
         refs.driver_install_button.set_sensitive(false);
-        refs.status.set_text("Системные функции доступны");
+        if driver_changed {
+            refs.status.set_text("Системные функции доступны");
+        }
     } else {
         refs.driver_state.set_text(
             snapshot
@@ -2959,12 +3030,14 @@ fn update_labels(refs: &ViewState, snapshot: &Snapshot) {
             .set_label(if snapshot.driver_install_ready {
                 "Установить Linuwu-Sense…"
             } else {
-                "Сначала перезагрузи ядро"
+                "Установка пока недоступна"
             });
         refs.driver_install_button
             .set_sensitive(snapshot.driver_install_ready);
-        refs.status
-            .set_text("Мониторинг работает · аппаратный драйвер не найден");
+        if driver_changed {
+            refs.status
+                .set_text("Мониторинг работает · аппаратный драйвер не найден");
+        }
     }
     refs.limiter_button
         .set_label(if snapshot.battery_limiter == Some(true) {
@@ -2996,6 +3069,24 @@ fn update_labels(refs: &ViewState, snapshot: &Snapshot) {
         None => "USB Charging · драйвер недоступен".to_owned(),
     };
     refs.usb_charging_button.set_label(&usb_label);
+    for (button, available) in [
+        (&refs.limiter_button, snapshot.battery_limiter.is_some()),
+        (&refs.lcd_overdrive_button, snapshot.lcd_overdrive.is_some()),
+        (
+            &refs.boot_sound_button,
+            snapshot.boot_animation_sound.is_some(),
+        ),
+        (
+            &refs.backlight_timeout_button,
+            snapshot.backlight_timeout.is_some(),
+        ),
+        (
+            &refs.usb_charging_button,
+            snapshot.usb_charging_limit.is_some(),
+        ),
+    ] {
+        button.set_sensitive(available);
+    }
 
     while let Some(child) = refs.temperatures.first_child() {
         refs.temperatures.remove(&child);
@@ -3007,6 +3098,14 @@ fn update_labels(refs: &ViewState, snapshot: &Snapshot) {
         refs.temperatures
             .append(&muted_label("Датчики температуры не найдены."));
     }
+    add_profile_buttons(refs, snapshot);
+}
+
+/// Добавляет одну точку в графики. Вызывается только по таймеру.
+fn record_history(refs: &ViewState, snapshot: &Snapshot) {
+    let amd_gpu_load = snapshot
+        .amd_gpu_load_percent
+        .map(|value| format!("{value}%"));
     {
         let mut history = refs.history.borrow_mut();
         append_history(
@@ -3018,8 +3117,8 @@ fn update_labels(refs: &ViewState, snapshot: &Snapshot) {
             snapshot
                 .gpu_temperature
                 .as_deref()
-                .or(amd_gpu_temperature.as_deref())
-                .and_then(parse_number),
+                .and_then(parse_number)
+                .or_else(|| temp_value(snapshot, &["amdgpu"])),
         );
         append_history(&mut history.cpu_load, snapshot.cpu_load_percent);
         append_history(
@@ -3031,10 +3130,19 @@ fn update_labels(refs: &ViewState, snapshot: &Snapshot) {
                 .and_then(parse_number),
         );
     }
-    add_profile_buttons(refs, snapshot);
 }
 
 fn add_profile_buttons(refs: &ViewState, snapshot: &Snapshot) {
+    let state = (
+        snapshot.profiles.clone(),
+        snapshot.profile.clone(),
+        snapshot.driver_available,
+        snapshot.on_ac_power,
+    );
+    if refs.shown_profiles.borrow().as_ref() == Some(&state) {
+        return;
+    }
+    *refs.shown_profiles.borrow_mut() = Some(state);
     while let Some(child) = refs.profile_buttons.first_child() {
         refs.profile_buttons.remove(&child);
     }
@@ -3064,31 +3172,31 @@ fn run_setting(refs: &ViewState, operation: &[&str]) {
             return;
         }
     }
-    match try_setting(operation) {
-        Ok(()) => {
-            let gpu_mode_requested =
-                if operation.first() == Some(&"driver") && operation.get(1) == Some(&"gpu_mode") {
-                    operation.get(2).and_then(|value| value.parse::<u8>().ok())
-                } else {
-                    None
-                };
-            if let Some(requested) = gpu_mode_requested {
-                refs.gpu_mode_pending_reboot
-                    .set(refs.gpu_mode_initial != Some(requested));
-            }
-            let next = collect_snapshot();
-            *refs.last_snapshot.borrow_mut() = next.clone();
-            update_labels(refs, &next);
-            refs.status.set_text(
-                if gpu_mode_requested.is_some() && refs.gpu_mode_pending_reboot.get() {
-                    "Режим GPU записан · перезагрузи ноутбук для применения"
-                } else {
-                    "Настройка применена"
-                },
-            );
+    let refs = refs.clone();
+    let operation: Vec<String> = operation.iter().map(|part| (*part).to_owned()).collect();
+    gtk::glib::spawn_future_local(async move {
+        let operation: Vec<&str> = operation.iter().map(String::as_str).collect();
+        if let Err(error) = try_setting_in_background(&operation).await {
+            refs.status.set_text(&error);
+            return;
         }
-        Err(error) => refs.status.set_text(&error),
-    }
+        let gpu_mode_requested = match operation.as_slice() {
+            ["driver", "gpu_mode", value] => value.parse::<u8>().ok(),
+            _ => None,
+        };
+        if let Some(requested) = gpu_mode_requested {
+            refs.gpu_mode_pending_reboot
+                .set(refs.gpu_mode_initial != Some(requested));
+        }
+        refresh_snapshot(&refs).await;
+        refs.status.set_text(
+            if gpu_mode_requested.is_some() && refs.gpu_mode_pending_reboot.get() {
+                "Режим GPU записан · перезагрузи ноутбук для применения"
+            } else {
+                "Настройка применена"
+            },
+        );
+    });
 }
 
 fn profile_available(profile: &str, driver_available: bool, on_ac_power: Option<bool>) -> bool {
@@ -3122,7 +3230,8 @@ fn try_setting(operation: &[&str]) -> Result<(), String> {
     };
     let content = match operation {
         ["profile", value] => value.to_string(),
-        ["fan", cpu, gpu] => format!("{cpu},{gpu}"),
+        ["fan", cpu, gpu] if valid_fan_text(cpu) && valid_fan_text(gpu) => format!("{cpu},{gpu}"),
+        ["fan", ..] => return Err("Вентиляторы: 0 (авто) или от 20 до 100%".into()),
         ["battery-limiter", value] => value.to_string(),
         ["battery-calibration", value] if ["0", "1"].contains(value) => value.to_string(),
         ["driver", name, value] => {
@@ -3171,7 +3280,7 @@ fn request_admin(operation: &[&str]) -> Result<(), String> {
     }
 }
 
-fn check_smart_health(refs: &ViewState) {
+async fn check_smart_health(refs: &ViewState) {
     let Ok(block_devices) = fs::read_dir("/sys/block") else {
         refs.checkup_smart
             .set_text("Не удалось найти накопители через sysfs");
@@ -3197,12 +3306,15 @@ fn check_smart_health(refs: &ViewState) {
             .set_text("Не удалось определить файл Nitro Control");
         return;
     };
-    let output = Command::new("pkexec")
-        .arg(executable)
-        .args(["--admin", "smart-health"])
-        .args(&names)
-        .output();
-    let Ok(output) = output else {
+    let output = gtk::gio::spawn_blocking(move || {
+        Command::new("pkexec")
+            .arg(executable)
+            .args(["--admin", "smart-health"])
+            .args(&names)
+            .output()
+    })
+    .await;
+    let Ok(Ok(output)) = output else {
         refs.checkup_smart
             .set_text("Не удалось запустить запрос системных прав (pkexec)");
         return;
@@ -3319,8 +3431,17 @@ fn color_hex(color: Rgb) -> String {
     format!("{:02X}{:02X}{:02X}", color.red, color.green, color.blue)
 }
 
+/// 0 означает автоматический режим, вручную разрешено 20–100%.
+fn valid_fan_value(value: u8) -> bool {
+    value == 0 || (20..=100).contains(&value)
+}
+
+fn valid_fan_text(text: &str) -> bool {
+    text.parse::<u8>().is_ok_and(valid_fan_value)
+}
+
 fn apply_fans(refs: &ViewState, cpu: u8, gpu: u8) {
-    if (cpu != 0 && !(20..=100).contains(&cpu)) || (gpu != 0 && !(20..=100).contains(&gpu)) {
+    if !valid_fan_value(cpu) || !valid_fan_value(gpu) {
         refs.status
             .set_text("Выбери авто или значение от 20 до 100%");
         return;
@@ -3601,4 +3722,41 @@ fn labeled_scale(name: &str, scale: &Scale) -> GtkBox {
     row.append(&label);
     row.append(scale);
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fan_values_allow_auto_or_safe_range() {
+        for good in ["0", "20", "55", "100"] {
+            assert!(valid_fan_text(good), "{good}");
+        }
+        for bad in ["1", "19", "101", "-1", "", "abc"] {
+            assert!(!valid_fan_text(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn loud_profiles_need_ac_power_with_driver() {
+        assert!(!profile_available("performance", true, Some(false)));
+        assert!(profile_available("balanced", true, Some(false)));
+        assert!(profile_available("performance", true, Some(true)));
+        assert!(profile_available("performance", false, Some(false)));
+    }
+
+    #[test]
+    fn colors_round_trip_through_hex() {
+        let color = parse_color("FF6B2C").unwrap();
+        assert_eq!(color_hex(color), "FF6B2C");
+        assert!(parse_color("FF6B2").is_err());
+        assert!(parse_color("GGGGGG").is_err());
+    }
+
+    #[test]
+    fn battery_time_is_rounded_up_to_minutes() {
+        assert_eq!(format_battery_time(61), "2 мин");
+        assert_eq!(format_battery_time(3600), "1 ч 0 мин");
+    }
 }
