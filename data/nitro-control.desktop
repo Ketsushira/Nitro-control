@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Nitro Control
+GenericName=Acer Nitro Control Center
+Comment=Performance, cooling and monitoring for Acer Nitro laptops
+Exec=nitro-control
+TryExec=nitro-control
+Icon=io.github.q.nitrocontrol
+Terminal=false
+Categories=System;HardwareSettings;
+StartupNotify=true

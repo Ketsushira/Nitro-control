@@ -1,0 +1,1 @@
+{"rustc":18278176450495004351,"features":"","declared_features":"","target":0,"profile":0,"path":0,"deps":[[6557439603276904804,"build_script_build",false,10449476056731430180]],"local":[{"RerunIfChanged":{"output":"debug/build/serde/5c1d643920f300e5/run/stdout","paths":["build.rs"]}}],"rustflags":[],"config":0,"compile_kind":0}
